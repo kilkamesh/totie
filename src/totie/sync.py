@@ -1,0 +1,210 @@
+"""`totie sync`: resolve, verify, then write files and the lock."""
+
+import os
+import tempfile
+from contextlib import ExitStack
+from pathlib import Path, PurePosixPath
+
+from totie import fetch, lock
+from totie.config import Config, Spec, load
+from totie.errors import IntegrityError
+from totie.paths import contained, validate_rel
+
+type Contents = dict[str, bytes]
+type Write = tuple[str, Path, bytes]
+
+
+def check(root: Path) -> list[str]:
+    """Offline: config vs lock vs disk. Empty when everything agrees."""
+    config = load(root)
+    current = lock.read(root)
+    if current is None:
+        return [f'{lock.LOCK} missing; run `totie sync`']
+    return lock.spec_drift(config, current) + lock.file_drift(root, current)
+
+
+def run(root: Path, *, frozen: bool) -> list[str]:
+    """Syncs the repository; returns what it did, one line per change."""
+    config = load(root)
+    old = lock.read(root)
+    if frozen:
+        old = _require_frozen(config, old)
+    entries: list[lock.Locked] = []
+    contents: Contents = {}
+    with ExitStack() as stack:
+        cache: fetch.Cache = {}
+        for spec in config.specs:
+            locked = _find(old, spec)
+            entry, files = _resolve(spec, locked, frozen, stack, cache)
+            entries.append(entry)
+            contents.update(files)
+    _guard_collisions([path for e in entries for path in e.files])
+    return _apply(root, old, lock.Lock(tuple(entries)), contents)
+
+
+def _require_frozen(config: Config, old: lock.Lock | None) -> lock.Lock:
+    if old is None:
+        raise IntegrityError(f'{lock.LOCK} missing; --frozen needs it')
+    problems = lock.spec_drift(config, old)
+    if problems:
+        raise IntegrityError('\n'.join(problems))
+    return old
+
+
+def _find(old: lock.Lock | None, spec: Spec) -> lock.Locked | None:
+    for entry in old.entries if old else ():
+        if entry.spec.to == spec.to:
+            return entry
+    return None
+
+
+def _dest(spec: Spec, rel: str) -> str:
+    if not spec.is_dir:
+        return validate_rel(spec.to).as_posix()
+    return validate_rel(spec.to + rel).as_posix()
+
+
+def _resolve(
+    spec: Spec,
+    locked: lock.Locked | None,
+    frozen: bool,
+    stack: ExitStack,
+    cache: fetch.Cache,
+) -> tuple[lock.Locked, Contents]:
+    if frozen and locked is None:
+        raise IntegrityError(f'{spec.to}: not in {lock.LOCK}')
+    commit: str | None = None
+    if spec.url is not None:
+        raw = {'': fetch.fetch_url(spec.url)}
+    else:
+        assert spec.git is not None and spec.ref is not None  # noqa: S101
+        assert spec.path is not None  # noqa: S101
+        rev = (
+            locked.commit if frozen and locked and locked.commit else spec.ref
+        )
+        commit, repo = fetch.git_checkout(stack, cache, spec.git, rev)
+        raw = fetch.git_files(repo, commit, spec.path)
+    files = {_dest(spec, rel): data for rel, data in raw.items()}
+    entry = lock.Locked(
+        spec, commit, {p: lock.sha256(d) for p, d in files.items()}
+    )
+    if locked is not None and frozen:
+        _verify(entry, locked)
+    return entry, files
+
+
+def _verify(got: lock.Locked, want: lock.Locked) -> None:
+    """--frozen: what was fetched must be exactly what the lock says."""
+    problems: list[str] = []
+    if got.commit != want.commit:
+        problems.append(
+            f'{want.spec.to}: commit is {got.commit}, lock has {want.commit}'
+        )
+    for path in sorted(got.files.keys() | want.files.keys()):
+        if path not in want.files:
+            problems.append(f'{path}: not in {lock.LOCK}')
+        elif path not in got.files:
+            problems.append(f'{path}: in {lock.LOCK} but not in the source')
+        elif got.files[path] != want.files[path]:
+            problems.append(f'{path}: sha256 does not match {lock.LOCK}')
+    if problems:
+        raise IntegrityError('\n'.join(problems))
+
+
+def _guard_collisions(paths: list[str]) -> None:
+    """Two files may not share a path, even on a case-folding disk."""
+    seen: dict[str, str] = {}
+    for path in paths:
+        key = path.casefold()
+        if key in seen:
+            raise IntegrityError(f'{path} collides with {seen[key]}')
+        seen[key] = path
+    for key, path in seen.items():
+        for parent in PurePosixPath(key).parents:
+            if str(parent) in seen:
+                raise IntegrityError(
+                    f'{path} is inside file {seen[str(parent)]}'
+                )
+
+
+def _plan(
+    root: Path, old: lock.Lock | None, contents: Contents
+) -> tuple[list[Write], list[tuple[str, Path]]]:
+    """What to write and delete; raises before anything is touched."""
+    owned = {
+        p: h for e in (old.entries if old else ()) for p, h in e.files.items()
+    }
+    writes: list[Write] = []
+    for rel, data in contents.items():
+        dest = contained(root, PurePosixPath(rel))
+        have = lock.disk_sha256(dest)
+        if have == lock.sha256(data):
+            continue
+        if have is not None and have != owned.get(rel):
+            why = (
+                'edited by hand'
+                if rel in owned
+                else 'exists and is not managed by totie'
+            )
+            raise IntegrityError(f'{rel}: {why}; delete it and run again')
+        writes.append((rel, dest, data))
+    removes: list[tuple[str, Path]] = []
+    for rel, digest in owned.items():
+        if rel in contents:
+            continue
+        dest = contained(root, PurePosixPath(rel))
+        have = lock.disk_sha256(dest)
+        if have is not None and have != digest:
+            raise IntegrityError(
+                f'{rel}: no longer wanted but edited by hand; delete it'
+            )
+        if have is not None:
+            removes.append((rel, dest))
+    return writes, removes
+
+
+def write_atomic(dest: Path, data: bytes) -> None:
+    """Temp file next to `dest`, fsync, then replace: never half-written."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix='.totie-')
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        Path(tmp).chmod(0o644)
+        Path(tmp).replace(dest)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _prune(root: Path, start: Path) -> None:
+    """Removes now-empty parent directories, never `root` itself."""
+    for parent in start.parents:
+        if parent == root or not parent.is_relative_to(root):
+            return
+        try:
+            parent.rmdir()
+        except OSError:
+            return
+
+
+def _apply(
+    root: Path, old: lock.Lock | None, new: lock.Lock, contents: Contents
+) -> list[str]:
+    writes, removes = _plan(root, old, contents)
+    done: list[str] = []
+    for rel, dest, data in writes:
+        write_atomic(dest, data)
+        done.append(f'wrote {rel}')
+    for rel, dest in removes:
+        dest.unlink()
+        _prune(root, dest)
+        done.append(f'removed {rel}')
+    text = lock.render(new)
+    path = contained(root, PurePosixPath(lock.LOCK))
+    if not path.exists() or path.read_text(encoding='utf-8') != text:
+        write_atomic(path, text.encode('utf-8'))
+        done.append(f'wrote {lock.LOCK}')
+    return done
