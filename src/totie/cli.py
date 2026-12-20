@@ -24,8 +24,18 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser('init', help='write a starter totie.toml')
     sync_parser = sub.add_parser(
         'sync',
-        help='fetch the files named in totie.toml and update totie.lock',
+        help='fetch what totie.toml names that totie.lock does not pin yet',
     )
+    update_parser = sub.add_parser(
+        'update',
+        help='resolve every ref anew and update totie.lock and the files',
+    )
+    for each in (sync_parser, update_parser):
+        each.add_argument(
+            '--force',
+            action='store_true',
+            help='overwrite files edited by hand (only those in totie.toml)',
+        )
     mode = sync_parser.add_mutually_exclusive_group()
     mode.add_argument(
         '--frozen',
@@ -53,18 +63,24 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):  # not when captured
             stream.reconfigure(encoding='utf-8')
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if getattr(args, 'check', False) and args.force:
+        parser.error('--force cannot be used with --check')
     root = Path.cwd().resolve()
     try:
         if args.command == 'init':
             done = init.run(root)
+        elif args.command == 'update':
+            done = sync.run(root, mode='update', force=args.force)
         elif args.check:
             problems = sync.check(root)
             for line in problems:
                 print(redact(line), file=sys.stderr)
             return 1 if problems else 0
         else:
-            done = sync.run(root, frozen=args.frozen)
+            mode = 'frozen' if args.frozen else 'sync'
+            done = sync.run(root, mode=mode, force=args.force)
     except TotieError as exc:
         print(f'totie: {redact(str(exc))}', file=sys.stderr)
         return 1

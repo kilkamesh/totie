@@ -1,9 +1,10 @@
-"""`totie sync`: resolve, verify, then write files and the lock."""
+"""`totie sync` and `totie update`: resolve, verify, then write."""
 
 import os
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
 from totie import fetch, lock
 from totie.config import Config, Spec, load
@@ -11,7 +12,8 @@ from totie.errors import IntegrityError
 from totie.paths import contained, validate_rel
 
 type Contents = dict[str, bytes]
-type Write = tuple[str, Path, bytes]
+type Write = tuple[str, Path, bytes, str]
+type Mode = Literal['sync', 'update', 'frozen']
 
 
 def check(root: Path) -> list[str]:
@@ -23,11 +25,16 @@ def check(root: Path) -> list[str]:
     return lock.spec_drift(config, current) + lock.file_drift(root, current)
 
 
-def run(root: Path, *, frozen: bool) -> list[str]:
-    """Syncs the repository; returns what it did, one line per change."""
+def run(root: Path, *, mode: Mode = 'sync', force: bool = False) -> list[str]:
+    """Syncs the repository; returns what it did, one line per change.
+
+    sync: entries unchanged in the lock stay at their locked commit; new
+    or changed entries are resolved. update: every entry is resolved anew.
+    frozen: everything must match the lock exactly.
+    """
     config = load(root)
     old = lock.read(root)
-    if frozen:
+    if mode == 'frozen':
         old = _require_frozen(config, old)
     entries: list[lock.Locked] = []
     contents: Contents = {}
@@ -35,11 +42,22 @@ def run(root: Path, *, frozen: bool) -> list[str]:
         cache: fetch.Cache = {}
         for spec in config.specs:
             locked = _find(old, spec)
-            entry, files = _resolve(spec, locked, frozen, stack, cache)
+            pin = locked if _pinned(mode, spec, locked) else None
+            if pin is not None and mode != 'frozen' and _on_disk(root, pin):
+                entry, files = pin, {}  # nothing to fetch
+            else:
+                entry, files = _resolve(spec, pin, stack, cache)
             entries.append(entry)
             contents.update(files)
     _guard_collisions([path for e in entries for path in e.files])
-    return _apply(root, old, lock.Lock(tuple(entries)), contents)
+    new = lock.Lock(tuple(entries))
+    return _apply(root, old, new, contents, force=force)
+
+
+def _pinned(mode: Mode, spec: Spec, locked: lock.Locked | None) -> bool:
+    if locked is None:
+        return False
+    return mode == 'frozen' or (mode == 'sync' and locked.spec == spec)
 
 
 def _require_frozen(config: Config, old: lock.Lock | None) -> lock.Lock:
@@ -64,37 +82,40 @@ def _dest(spec: Spec, rel: str) -> str:
     return validate_rel(spec.to + rel).as_posix()
 
 
+def _on_disk(root: Path, pin: lock.Locked) -> bool:
+    return all(
+        lock.disk_sha256(contained(root, PurePosixPath(path))) == digest
+        for path, digest in pin.files.items()
+    )
+
+
 def _resolve(
     spec: Spec,
-    locked: lock.Locked | None,
-    frozen: bool,
+    pin: lock.Locked | None,
     stack: ExitStack,
     cache: fetch.Cache,
 ) -> tuple[lock.Locked, Contents]:
-    if frozen and locked is None:
-        raise IntegrityError(f'{spec.to}: not in {lock.LOCK}')
+    """Fetches `spec`; at the locked commit and checked when `pin` is set."""
     commit: str | None = None
     if spec.url is not None:
         raw = {'': fetch.fetch_url(spec.url)}
     else:
         assert spec.git is not None and spec.ref is not None  # noqa: S101
         assert spec.path is not None  # noqa: S101
-        rev = (
-            locked.commit if frozen and locked and locked.commit else spec.ref
-        )
+        rev = pin.commit if pin and pin.commit else spec.ref
         commit, repo = fetch.git_checkout(stack, cache, spec.git, rev)
         raw = fetch.git_files(repo, commit, spec.path)
     files = {_dest(spec, rel): data for rel, data in raw.items()}
     entry = lock.Locked(
         spec, commit, {p: lock.sha256(d) for p, d in files.items()}
     )
-    if locked is not None and frozen:
-        _verify(entry, locked)
+    if pin is not None:
+        _verify(entry, pin)
     return entry, files
 
 
 def _verify(got: lock.Locked, want: lock.Locked) -> None:
-    """--frozen: what was fetched must be exactly what the lock says."""
+    """A pinned entry must fetch exactly what the lock says."""
     problems: list[str] = []
     if got.commit != want.commit:
         problems.append(
@@ -128,7 +149,12 @@ def _guard_collisions(paths: list[str]) -> None:
 
 
 def _plan(
-    root: Path, old: lock.Lock | None, contents: Contents
+    root: Path,
+    old: lock.Lock | None,
+    wanted: set[str],
+    contents: Contents,
+    *,
+    force: bool,
 ) -> tuple[list[Write], list[tuple[str, Path]]]:
     """What to write and delete; raises before anything is touched."""
     owned = {
@@ -140,17 +166,21 @@ def _plan(
         have = lock.disk_sha256(dest)
         if have == lock.sha256(data):
             continue
+        verb = 'wrote'
         if have is not None and have != owned.get(rel):
-            why = (
-                'edited by hand'
-                if rel in owned
-                else 'exists and is not managed by totie'
-            )
-            raise IntegrityError(f'{rel}: {why}; delete it and run again')
-        writes.append((rel, dest, data))
+            if not force:
+                why = (
+                    'edited by hand'
+                    if rel in owned
+                    else 'exists and is not managed by totie'
+                )
+                msg = f'{rel}: {why}; delete it or use --force'
+                raise IntegrityError(msg)
+            verb = 'overwrote'
+        writes.append((rel, dest, data, verb))
     removes: list[tuple[str, Path]] = []
     for rel, digest in owned.items():
-        if rel in contents:
+        if rel in wanted:
             continue
         dest = contained(root, PurePosixPath(rel))
         have = lock.disk_sha256(dest)
@@ -191,13 +221,19 @@ def _prune(root: Path, start: Path) -> None:
 
 
 def _apply(
-    root: Path, old: lock.Lock | None, new: lock.Lock, contents: Contents
+    root: Path,
+    old: lock.Lock | None,
+    new: lock.Lock,
+    contents: Contents,
+    *,
+    force: bool,
 ) -> list[str]:
-    writes, removes = _plan(root, old, contents)
+    wanted = {p for e in new.entries for p in e.files}
+    writes, removes = _plan(root, old, wanted, contents, force=force)
     done: list[str] = []
-    for rel, dest, data in writes:
+    for rel, dest, data, verb in writes:
         write_atomic(dest, data)
-        done.append(f'wrote {rel}')
+        done.append(f'{verb} {rel}')
     for rel, dest in removes:
         dest.unlink()
         _prune(root, dest)

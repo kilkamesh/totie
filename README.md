@@ -24,7 +24,8 @@ to  = "vendor/LICENSE.txt"
 
 ```sh
 totie init            # write a starter totie.toml
-totie sync            # fetch, write files, update totie.lock
+totie sync            # apply totie.toml; entries in totie.lock stay pinned
+totie update          # move every ref to its newest commit, update the lock
 totie sync --frozen   # install exactly what totie.lock says (CI, fresh clone)
 totie sync --check    # offline: config, lock and files must agree
 ```
@@ -37,7 +38,8 @@ every git entry to a commit and every file to a sha256 of its raw bytes.
 - Totie writes only the files named in `totie.toml`, always inside the
   repository. `..`, `.git`, symlinks and absolute paths are refused.
 - A file edited by hand, or one that exists but totie does not manage, is
-  never overwritten: delete it and run again.
+  never overwritten unless you pass `--force`.
+- Other files in a synced directory are never touched.
 - A file dropped from `totie.toml` is deleted only if it is unchanged.
 - Re-running `totie sync` when nothing changed writes nothing.
 - Hashes cover raw bytes. On Windows set `* -text` in `.gitattributes` for

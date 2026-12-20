@@ -53,12 +53,32 @@ bytes. Commit the lock together with the synced files.
 | command | network | writes | use |
 |---|---|---|---|
 | `totie init` | no | `totie.toml` | start a new config; refuses if one exists |
-| `totie sync` | yes | files, lock | add or update files |
+| `totie sync` | only for new or changed entries | files, lock | apply `totie.toml`; entries already in the lock stay where they are |
+| `totie update` | yes | files, lock | resolve every ref anew (move branches to their newest commit) |
 | `totie sync --frozen` | yes | files only | CI and fresh clones: exactly what the lock says |
 | `totie sync --check` | no | nothing | CI: config, lock and files must agree |
 
 Exit code `0` means success. `1` means a failure or drift; the reason is
 printed to stderr. `2` is a usage error.
+
+### sync versus update
+
+`totie sync` never moves an entry that the lock already pins. An entry is
+pinned when its `from`, `url`, `ref` and `to` are unchanged since the lock was
+written. Adding a `[[file]]` fetches only that file; with `ref = "main"` the
+other entries stay on their locked commits. A pinned entry whose files are
+all on disk is not even fetched. If one of its files is missing or edited,
+totie fetches it at the locked commit and checks the hash.
+
+`totie update` resolves every entry anew. Use it when you want the newest
+commit of a branch. Review the diff, then commit the files and the lock.
+
+### --force
+
+`--force` (on `sync` and `update`) overwrites a file that was edited by hand
+or that exists but is not managed by totie. It only applies to files named in
+`totie.toml`, and each one is reported as `overwrote <path>`. It cannot be
+combined with `--check`.
 
 ## What sync does to files that already exist
 
@@ -66,12 +86,20 @@ printed to stderr. `2` is a usage error.
 |---|---|
 | missing, or equal to the new content | written, or left alone |
 | listed in the lock and unchanged | replaced |
-| listed in the lock but edited | error: delete it and run again |
-| not in the lock and different | error: delete it and run again |
+| listed in the lock but edited | error; `--force` overwrites it |
+| not in the lock and different | error; `--force` overwrites it |
 | dropped from `totie.toml` and unchanged | deleted, then empty parent directories |
 | dropped from `totie.toml` and edited | error: delete it yourself |
 
 Nothing on disk changes if any of these checks fails.
+
+### Your own files in a synced directory
+
+For a directory entry, totie manages only the files that exist in the source.
+Any other file in the target directory, such as a local `override.yml`, is
+never read, changed or deleted, and `--check` ignores it. The one conflict is
+a source that later adds a file with the same name as yours: totie then stops
+with an error, and `--force` replaces yours.
 
 ## Windows line endings
 
